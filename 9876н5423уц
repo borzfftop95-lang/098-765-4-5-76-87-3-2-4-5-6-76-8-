@@ -1,0 +1,301 @@
+import asyncio
+import logging
+import sqlite3
+import os
+from datetime import datetime
+from aiogram import Bot, Dispatcher, F
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ParseMode
+from aiogram.filters import Command
+from aiogram.types import Message, CallbackQuery, FSInputFile, InlineKeyboardMarkup, InlineKeyboardButton
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.fsm.storage.memory import MemoryStorage
+from PIL import Image
+import aiofiles
+
+# ========================= CONFIG =========================
+BOT_TOKEN = "8636106283:AAGAC8QJxAo32YKwGOGfjCBjOGVBtwekon0"  # ← ваша заглушка
+CHANNEL_ID = "@Frozen_crmp"
+
+# ========================= LOGGING =========================
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+# ========================= BOT & DP =========================
+bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+storage = MemoryStorage()
+dp = Dispatcher(storage=storage)
+
+# ========================= DATABASE =========================
+def init_db():
+    conn = sqlite3.connect('bot.db')
+    cur = conn.cursor()
+    cur.execute('''
+        CREATE TABLE IF NOT EXISTS users (
+            user_id INTEGER PRIMARY KEY,
+            registered_at TEXT,
+            conversion_count INTEGER DEFAULT 0
+        )
+    ''')
+    cur.execute('''
+        CREATE TABLE IF NOT EXISTS settings (
+            key TEXT PRIMARY KEY,
+            value INTEGER
+        )
+    ''')
+    # Счётчик пользователей для первого привата
+    cur.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('private_users', 0)")
+    conn.commit()
+    conn.close()
+
+def get_private_users():
+    conn = sqlite3.connect('bot.db')
+    cur = conn.cursor()
+    cur.execute("SELECT value FROM settings WHERE key = 'private_users'")
+    result = cur.fetchone()
+    conn.close()
+    return result[0] if result else 0
+
+def increment_private_users():
+    conn = sqlite3.connect('bot.db')
+    cur = conn.cursor()
+    cur.execute("UPDATE settings SET value = value + 1 WHERE key = 'private_users'")
+    conn.commit()
+    new_count = get_private_users()
+    conn.close()
+    return new_count
+
+def add_user(user_id: int):
+    conn = sqlite3.connect('bot.db')
+    cur = conn.cursor()
+    cur.execute("INSERT OR IGNORE INTO users (user_id, registered_at) VALUES (?, ?)",
+                (user_id, datetime.now().isoformat()))
+    conn.commit()
+    conn.close()
+
+def increment_conversions(user_id: int):
+    conn = sqlite3.connect('bot.db')
+    cur = conn.cursor()
+    cur.execute("UPDATE users SET conversion_count = conversion_count + 1 WHERE user_id = ?", (user_id,))
+    conn.commit()
+    conn.close()
+
+# ========================= KEYBOARDS =========================
+def get_main_menu():
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=f"🔒 <b>Приваты</b>", callback_data="privates")],
+        [
+            InlineKeyboardButton(text=f"📢 <b>Наши каналы</b>", callback_data="channels"),
+            InlineKeyboardButton(text=f"🔄 <b>Конвертация</b>", callback_data="conversion")
+        ]
+    ])
+    return kb
+
+def get_back_button():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="⬅ Назад", callback_data="back_to_main")]
+    ])
+
+def get_channels_kb():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="⬅ Назад", callback_data="back_to_main")]
+    ])
+
+def get_conversion_menu():
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="PNG → BMP", callback_data="conv_png_bmp")],
+        [InlineKeyboardButton(text="BMP → PNG", callback_data="conv_bmp_png")],
+        [InlineKeyboardButton(text="PNG → BTX", callback_data="conv_png_btx")],
+        [InlineKeyboardButton(text="BTX → PNG", callback_data="conv_btx_png")],
+        [InlineKeyboardButton(text="BMP → BTX", callback_data="conv_bmp_btx")],
+        [InlineKeyboardButton(text="BTX → BMP", callback_data="conv_btx_bmp")],
+        [InlineKeyboardButton(text="⬅ Назад", callback_data="back_to_main")]
+    ])
+    return kb
+
+def get_privates_menu():
+    count = get_private_users()
+    kb = []
+    kb.append([InlineKeyboardButton(text="⬅ Назад", callback_data="back_to_main")])
+    
+    if count >= 100:
+        kb.insert(0, [InlineKeyboardButton(
+            text=f"🎁 <b>Бесплатный приват</b>",
+            url="https://t.me/+gH-FtYx7gOlmNTky"
+        )])
+    
+    return InlineKeyboardMarkup(inline_keyboard=kb)
+
+# ========================= STATES =========================
+class Conversion(StatesGroup):
+    waiting_for_file = State()
+    conversion_type = State()
+
+# ========================= SUBSCRIPTION CHECK =========================
+async def check_subscription(user_id: int) -> bool:
+    try:
+        member = await bot.get_chat_member(CHANNEL_ID, user_id)
+        return member.status in ["member", "administrator", "creator"]
+    except:
+        return False
+
+# ========================= START =========================
+@dp.message(Command("start"))
+async def cmd_start(message: Message):
+    user_id = message.from_user.id
+    add_user(user_id)
+    
+    if not await check_subscription(user_id):
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="🔗 Подписаться", url=f"https://t.me/{CHANNEL_ID[1:]}")],
+            [InlineKeyboardButton(text="✅ Проверить подписку", callback_data="check_sub")]
+        ])
+        await message.answer(
+            "<b>❗ Для продолжения необходимо подписаться на наш канал.</b>",
+            reply_markup=kb
+        )
+        return
+    
+    await message.answer(
+        "<b>Shishani Tools — бот-помощник для удобной навигации по проектам и каналам SHISHANI.</b>\n\n"
+        "<i>По всем вопросам писать:</i> @Frozen_Shishan",
+        reply_markup=get_main_menu()
+    )
+
+# ========================= CALLBACKS =========================
+@dp.callback_query(F.data == "check_sub")
+async def check_sub_callback(call: CallbackQuery):
+    if await check_subscription(call.from_user.id):
+        await call.message.edit_text(
+            "<b>Shishani Tools — бот-помощник для удобной навигации по проектам и каналам SHISHANI.</b>\n\n"
+            "<i>По всем вопросам писать:</i> @Frozen_Shishan",
+            reply_markup=get_main_menu()
+        )
+    else:
+        await call.answer("Вы ещё не подписались на канал!", show_alert=True)
+
+@dp.callback_query(F.data == "back_to_main")
+async def back_to_main(call: CallbackQuery):
+    await call.message.edit_text(
+        "<b>Главное меню</b>",
+        reply_markup=get_main_menu()
+    )
+
+@dp.callback_query(F.data == "channels")
+async def show_channels(call: CallbackQuery):
+    text = "<b>Наши каналы</b>\n\n" \
+           "@Frozen_crmp\n" \
+           "@Shishani_mta\n" \
+           "@Shishani_Tuning\n" \
+           "@Crmp_Tutorial"
+    await call.message.edit_text(text, reply_markup=get_channels_kb())
+
+@dp.callback_query(F.data == "privates")
+async def show_privates(call: CallbackQuery):
+    count = get_private_users()
+    text = f"<b>Наши приваты</b>\n\n" \
+           f"Приват моделеров — 1299₽\n" \
+           f"<b>{count}/100</b> пользователей\n\n" \
+           f"Приват редакторов — 100₽\n" \
+           f"Приват редакторов #2 — 40₽"
+    
+    await call.message.edit_text(text, reply_markup=get_privates_menu())
+
+@dp.callback_query(F.data == "conversion")
+async def start_conversion(call: CallbackQuery, state: FSMContext):
+    await call.message.edit_text("<b>Выберите направление конвертации:</b>", reply_markup=get_conversion_menu())
+    await state.set_state(Conversion.waiting_for_file)
+
+# Конвертация callbacks
+conversion_map = {
+    "conv_png_bmp": ("png", "bmp"),
+    "conv_bmp_png": ("bmp", "png"),
+    "conv_png_btx": ("png", "btx"),
+    "conv_btx_png": ("btx", "png"),
+    "conv_bmp_btx": ("bmp", "btx"),
+    "conv_btx_bmp": ("btx", "bmp"),
+}
+
+@dp.callback_query(F.data.startswith("conv_"))
+async def set_conversion_type(call: CallbackQuery, state: FSMContext):
+    conv_type = call.data
+    from_fmt, to_fmt = conversion_map[conv_type]
+    await state.update_data(conversion_type=(from_fmt, to_fmt))
+    await call.message.edit_text(
+        f"<b>Отправьте файл для конвертации {from_fmt.upper()} → {to_fmt.upper()}</b>\n\n"
+        "Поддерживаемые форматы: PNG, BMP, BTX",
+        reply_markup=get_back_button()
+    )
+    await state.set_state(Conversion.waiting_for_file)
+
+# Обработка файлов
+@dp.message(Conversion.waiting_for_file, F.document | F.photo)
+async def process_file(message: Message, state: FSMContext):
+    user_id = message.from_user.id
+    data = await state.get_data()
+    conv_info = data.get("conversion_type")
+    
+    if not conv_info:
+        await message.answer("<b>Сначала выберите направление конвертации.</b>")
+        return
+
+    from_fmt, to_fmt = conv_info
+    
+    # Получаем файл
+    if message.document:
+        file = message.document
+        file_name = file.file_name or "file"
+        ext = file_name.split('.')[-1].lower() if '.' in file_name else ""
+    else:  # photo
+        file = message.photo[-1]
+        ext = "jpg"
+
+    if ext not in ["png", "bmp", "btx", "jpg", "jpeg"]:
+        await message.answer("<b>❌ Неподдерживаемый формат!</b>\n\n"
+                           "Разрешены: PNG, BMP, BTX")
+        return
+
+    # Скачиваем файл
+    file_path = f"temp_{user_id}_{file.file_id}.{ext}"
+    await bot.download(file, file_path)
+
+    try:
+        # Конвертация
+        if from_fmt == "btx" or to_fmt == "btx":
+            # Заглушка для BTX (нужна ваша логика)
+            await message.answer("<b>BTX-конвертация в разработке.</b> Используйте PNG/BMP пока.")
+            os.remove(file_path)
+            await state.clear()
+            return
+
+        img = Image.open(file_path)
+        output_path = f"converted_{user_id}.{to_fmt}"
+        img.save(output_path, format=to_fmt.upper())
+
+        # Отправляем результат
+        await message.answer_document(
+            FSInputFile(output_path),
+            caption=f"<b>✅ Конвертация завершена!</b>\n{from_fmt.upper()} → {to_fmt.upper()}"
+        )
+
+        increment_conversions(user_id)
+        os.remove(file_path)
+        os.remove(output_path)
+
+    except Exception as e:
+        logger.error(e)
+        await message.answer("<b>❌ Ошибка при конвертации файла.</b>")
+        if os.path.exists(file_path):
+            os.remove(file_path)
+
+    await state.clear()
+
+# ========================= MAIN =========================
+async def main():
+    init_db()
+    logger.info("Бот запущен...")
+    await dp.start_polling(bot)
+
+if __name__ == "__main__":
+    asyncio.run(main())
